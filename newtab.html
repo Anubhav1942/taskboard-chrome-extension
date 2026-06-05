@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskBoard</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header id="header">
+  <div id="header-left">
+    <h1>TaskBoard</h1>
+    <div class="header-left-meta">
+      <div class="date-str" id="date-display"></div>
+      <div id="header-progress">
+        <span id="progress-summary">0/0 done</span>
+        <div id="progress-bar-wrap"><div id="progress-bar"></div></div>
+        <span id="time-summary"></span>
+      </div>
+    </div>
+    <span id="save-flash">✓ Saved</span>
+  </div>
+
+  <!-- Centered search bar -->
+  <div id="header-center">
+    <div id="header-search-wrap">
+      <span class="header-search-icon">🔍</span>
+      <input type="text" id="header-search-input" placeholder="Search tasks… (⌘K)" autocomplete="off" spellcheck="false" />
+    </div>
+  </div>
+
+  <div id="header-right">
+    <!-- More dropdown -->
+    <div id="more-menu-wrap">
+      <button class="btn-ghost" id="btn-more">⋯ More</button>
+      <div id="more-menu" class="more-dropdown" style="display:none">
+        <button class="more-item" id="btn-categories">🏷 Tags</button>
+        <button class="more-item" id="btn-archive">📦 Archive</button>
+        <button class="more-item" id="btn-history">🕓 History</button>
+        <div class="more-divider"></div>
+        <button class="more-item" id="btn-export">↓ Backup</button>
+        <button class="more-item" id="btn-import">↑ Restore</button>
+        <input type="file" id="import-file-input" accept=".json" style="display:none" />
+        <div class="more-divider"></div>
+        <button class="more-item" id="btn-help">? Help</button>
+        <button class="more-item" id="btn-settings">⚙ Settings</button>
+      </div>
+    </div>
+    <button class="btn-recurring" id="btn-add-recurring">🔁 Recurring</button>
+    <button class="btn-primary" id="btn-add-task">+ Add Task</button>
+  </div>
+</header>
+
+<!-- 24hr Timeline Section -->
+<section id="timeline-section">
+  <div id="timeline-toolbar">
+    <span class="tl-label">📅 Today's Schedule</span>
+    <div class="tl-controls">
+      <span id="tl-total-time"></span>
+      <span id="tl-lock-badge" style="display:none;font-size:10px;color:#22c55e;font-weight:600;">🔒 Locked</span>
+      <button class="btn-ghost btn-xs" id="btn-auto-schedule" title="Pack all pending tasks from now">⚡ Auto-Schedule</button>
+      <button class="btn-primary btn-xs" id="btn-confirm-schedule" title="Lock these times onto all tasks">✓ Confirm Schedule</button>
+      <button class="btn-ghost btn-xs" id="btn-unlock-schedule" style="display:none" title="Unlock and return to live auto-schedule">🔓 Unlock</button>
+      <button class="btn-ghost btn-xs" id="btn-timeline-toggle">▲ Hide</button>
+    </div>
+  </div>
+  <div id="timeline-wrap">
+    <div id="timeline-queue">
+      <div class="tl-queue-label">Queue</div>
+      <div id="tl-queue-tasks"></div>
+    </div>
+    <div id="timeline-scroll">
+      <div id="timeline-track"></div>
+    </div>
+  </div>
+</section>
+
+<div id="main">
+  <!-- Board columns injected by JS -->
+  <div id="board">
+    <!-- Recurring column (always last before add-bucket btn) -->
+    <div class="column col-recurring-wrap" id="col-recurring">
+      <div class="column-header">
+        <div class="column-title">
+          <span class="col-dot" style="background:var(--recurring-color)"></span>Recurring
+        </div>
+        <span class="col-count" id="count-recurring">0</span>
+      </div>
+      <div class="cards-wrap" id="cards-recurring"></div>
+    </div>
+    <button class="btn-add-bucket" id="btn-add-bucket">+ Add Column</button>
+  </div>
+
+  <aside id="sidebar">
+    <div class="sidebar-tabs">
+      <button class="sidebar-tab active" data-tab="today">Today</button>
+      <button class="sidebar-tab" data-tab="analytics">Analytics</button>
+      <button class="sidebar-tab" data-tab="recurring">Log</button>
+    </div>
+
+    <div id="tab-today">
+      <div class="sidebar-section">
+        <h3>Today's Progress</h3>
+        <div id="chart-wrap"><canvas id="progress-chart"></canvas></div>
+        <div class="chart-legend">
+          <div class="legend-item"><span class="legend-label"><span class="legend-dot" style="background:#6366f1"></span>To Do</span><span class="legend-count" id="legend-todo">0</span></div>
+          <div class="legend-item"><span class="legend-label"><span class="legend-dot" style="background:#f59e0b"></span>In Progress</span><span class="legend-count" id="legend-inprogress">0</span></div>
+          <div class="legend-item"><span class="legend-label"><span class="legend-dot" style="background:#22c55e"></span>Done</span><span class="legend-count" id="legend-done">0</span></div>
+        </div>
+      </div>
+      <div class="sidebar-section">
+        <h3>Stats</h3>
+        <div class="stats-grid">
+          <div class="stat-box"><div class="stat-num" id="stat-total">0</div><div class="stat-label">Tasks</div></div>
+          <div class="stat-box"><div class="stat-num" id="stat-high" style="color:var(--priority-high)">0</div><div class="stat-label">High Pri</div></div>
+          <div class="stat-box"><div class="stat-num" id="stat-done" style="color:var(--col-done)">0</div><div class="stat-label">Done</div></div>
+          <div class="stat-box"><div class="stat-num" id="stat-time" style="color:var(--accent)">—</div><div class="stat-label">Est. Time</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-analytics" style="display:none">
+      <div class="sidebar-section">
+        <h3>Output Impact vs Time</h3>
+        <div class="analytics-period-row">
+          <button class="period-btn active" data-period="3">3D</button>
+          <button class="period-btn" data-period="7">Week</button>
+          <button class="period-btn" data-period="30">Month</button>
+          <button class="period-btn" data-period="90">Quarter</button>
+        </div>
+        <div id="analytics-body"></div>
+      </div>
+    </div>
+
+    <div id="tab-recurring" style="display:none">
+      <div class="sidebar-section">
+        <h3>Completion — Last 14 Days</h3>
+        <canvas id="rec-chart" style="width:100%;height:100px;display:block;margin-bottom:16px"></canvas>
+        <h3 style="margin-bottom:12px">Daily Log</h3>
+        <div id="rec-analytics"></div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Toast -->
+<div id="toast"></div>
+
+<!-- Search Overlay -->
+<div class="modal-overlay" id="search-overlay">
+  <div class="modal search-modal">
+    <div class="search-input-wrap">
+      <span class="search-icon">🔍</span>
+      <input type="text" id="search-input" placeholder="Search tasks, recurring, categories…" autocomplete="off" spellcheck="false" />
+      <kbd>Esc</kbd>
+    </div>
+    <div id="search-results"></div>
+  </div>
+</div>
+
+<!-- Task Modal -->
+<div class="modal-overlay" id="modal-overlay">
+  <div class="modal modal-wide">
+    <h2 id="modal-title">Add Task</h2>
+    <div class="form-row-2col">
+      <div class="form-row" style="margin-bottom:0">
+        <label>Task Title</label>
+        <input type="text" id="f-title" placeholder="What needs to be done?" />
+      </div>
+      <div class="form-row" id="f-bucket-row" style="margin-bottom:0">
+        <label>Column</label>
+        <select id="f-bucket"></select>
+      </div>
+    </div>
+    <div class="form-row" style="margin-top:12px">
+      <label>Description (optional)</label>
+      <div id="f-desc-toolbar" class="desc-toolbar">
+        <button type="button" class="desc-tool" data-cmd="bold" title="Bold"><b>B</b></button>
+        <button type="button" class="desc-tool" data-cmd="italic" title="Italic"><i>I</i></button>
+        <button type="button" class="desc-tool" data-cmd="ul" title="Bullet list">• List</button>
+        <button type="button" class="desc-tool" data-cmd="ol" title="Numbered list">1. List</button>
+        <button type="button" class="desc-tool" data-cmd="link" title="Insert link">🔗 Link</button>
+      </div>
+      <div id="f-desc" class="desc-editor" contenteditable="true" data-placeholder="Notes, links…"></div>
+    </div>
+    <div class="form-row">
+      <label>Category</label>
+      <div id="f-category-wrap" class="category-picker-wrap"></div>
+      <span id="f-cat-add-inline" class="cat-add-inline-btn" style="margin-top:5px;display:inline-block">+ New category</span>
+      <div id="f-cat-new-row" class="cat-new-inline-row" style="display:none">
+        <input type="text" id="f-new-cat-name" placeholder="Category name…" />
+        <div id="f-new-cat-colors" class="inline-color-picker"></div>
+        <button type="button" class="btn-primary btn-xs" id="f-btn-add-cat">Add</button>
+        <button type="button" class="btn-ghost btn-xs" id="f-btn-cancel-cat">✕</button>
+      </div>
+    </div>
+    <div class="checkbox-row">
+      <input type="checkbox" id="f-isbreak" />
+      <label for="f-isbreak">⏱ Mark as break</label>
+    </div>
+    <div id="break-toggle-fields">
+      <div class="form-row-3col">
+        <div class="form-row">
+          <label>Type</label>
+          <select id="f-type">
+            <option value="addon">Add-on</option>
+            <option value="constant">Constant</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Priority</label>
+          <select id="f-priority">
+            <option value="high">🔴 High</option>
+            <option value="medium" selected>🟡 Medium</option>
+            <option value="low">🟢 Low</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Output Impact</label>
+          <select id="f-impact">
+            <option value="">— none —</option>
+            <option value="critical">🚨 Critical</option>
+            <option value="high">⬆ High</option>
+            <option value="medium">➡ Medium</option>
+            <option value="low">⬇ Low</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row-2col">
+        <div class="form-row">
+          <label>Deadline (optional)</label>
+          <input type="date" id="f-deadline" />
+        </div>
+        <div class="form-row">
+          <label>Time estimate</label>
+          <select id="f-time">
+            <option value="">— none —</option>
+            <option value="15">15 min</option>
+            <option value="30">30 min</option>
+            <option value="45">45 min</option>
+            <option value="60">1 hour</option>
+            <option value="90">1.5 hours</option>
+            <option value="120">2 hours</option>
+            <option value="180">3 hours</option>
+            <option value="240">4 hours</option>
+            <option value="360">6 hours</option>
+            <option value="480">Full day</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row-2col">
+        <div class="form-row">
+          <label>Scheduled start (optional)</label>
+          <input type="time" id="f-scheduled-start" />
+        </div>
+        <div class="form-row"><!-- spacer --></div>
+      </div>
+      <div class="form-row-2col">
+        <div class="checkbox-row">
+          <input type="checkbox" id="f-carry" />
+          <label for="f-carry">Carry forward if not done</label>
+        </div>
+        <div class="checkbox-row">
+          <input type="checkbox" id="f-pinned" />
+          <label for="f-pinned">📌 Pin to top</label>
+        </div>
+      </div>
+    </div>
+    <div id="break-time-field" style="display:none">
+      <div class="form-row">
+        <label>Break duration</label>
+        <select id="f-break-time">
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="45">45 min</option>
+          <option value="60" selected>1 hour</option>
+          <option value="90">1.5 hours</option>
+          <option value="120">2 hours</option>
+          <option value="180">3 hours</option>
+          <option value="240">4 hours</option>
+          <option value="360">6 hours</option>
+          <option value="480">Full day</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-danger-solid" id="modal-delete" style="display:none;margin-right:auto">Delete Task</button>
+      <button class="btn-ghost" id="modal-cancel">Cancel</button>
+      <button class="btn-primary" id="modal-save">Save Task</button>
+    </div>
+  </div>
+</div>
+
+<!-- Recurring Modal -->
+<div class="modal-overlay" id="rec-modal-overlay">
+  <div class="modal">
+    <h2 id="rec-modal-title">Add Recurring Task</h2>
+    <div class="form-row"><label>Title</label><input type="text" id="rf-title" placeholder="e.g. Morning standup…" /></div>
+    <div class="form-row"><label>Description (optional)</label><textarea id="rf-desc" rows="2"></textarea></div>
+    <div class="form-row">
+      <label>Category</label>
+      <div id="rf-category-wrap" class="category-picker-wrap"></div>
+    </div>
+    <div class="form-row-2col">
+      <div class="form-row">
+        <label>Output Impact</label>
+        <select id="rf-impact">
+          <option value="">— none —</option>
+          <option value="critical">🚨 Critical</option>
+          <option value="high">⬆ High</option>
+          <option value="medium">➡ Medium</option>
+          <option value="low">⬇ Low</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>Time estimate</label>
+        <select id="rf-time">
+          <option value="">— none —</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="45">45 min</option>
+          <option value="60">1 hour</option>
+          <option value="90">1.5 hours</option>
+          <option value="120">2 hours</option>
+          <option value="180">3 hours</option>
+          <option value="240">4 hours</option>
+          <option value="480">Full day</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-ghost" id="rec-modal-cancel">Cancel</button>
+      <button class="btn-primary" id="rec-modal-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add Bucket Modal -->
+<div class="modal-overlay" id="bucket-modal-overlay">
+  <div class="modal" style="max-width:340px">
+    <h2 id="bucket-modal-title">Add Column</h2>
+    <div class="form-row"><label>Column Name</label><input type="text" id="bk-label" placeholder="e.g. Review, Blocked…" /></div>
+    <div class="form-row">
+      <label>Color</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px" id="bk-color-picker">
+        <div class="color-swatch active" data-color="#6366f1" style="background:#6366f1"></div>
+        <div class="color-swatch" data-color="#f59e0b" style="background:#f59e0b"></div>
+        <div class="color-swatch" data-color="#22c55e" style="background:#22c55e"></div>
+        <div class="color-swatch" data-color="#ef4444" style="background:#ef4444"></div>
+        <div class="color-swatch" data-color="#06b6d4" style="background:#06b6d4"></div>
+        <div class="color-swatch" data-color="#8b5cf6" style="background:#8b5cf6"></div>
+        <div class="color-swatch" data-color="#f97316" style="background:#f97316"></div>
+        <div class="color-swatch" data-color="#ec4899" style="background:#ec4899"></div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-ghost" id="bucket-modal-cancel">Cancel</button>
+      <button class="btn-primary" id="bucket-modal-save">Add Column</button>
+    </div>
+  </div>
+</div>
+
+<!-- Categories Manager Modal -->
+<div class="modal-overlay" id="categories-overlay">
+  <div class="modal" style="max-width:420px">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+      <h2 style="margin:0">Categories</h2>
+      <button class="btn-ghost" id="categories-close">Close</button>
+    </div>
+    <div id="categories-list" style="margin-bottom:16px"></div>
+    <div class="cat-add-row">
+      <input type="text" id="new-cat-name" placeholder="Category name…" />
+      <div id="new-cat-color-picker" style="display:flex;gap:4px"></div>
+      <button class="btn-primary btn-xs" id="btn-add-category">Add</button>
+    </div>
+  </div>
+</div>
+
+<!-- Archive Modal -->
+<div class="modal-overlay" id="archive-overlay">
+  <div class="modal" style="width:700px;max-width:96vw">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+      <h2 style="margin:0">Archived Tasks</h2>
+      <button class="btn-ghost" id="archive-close">Close</button>
+    </div>
+    <div id="archive-list"></div>
+  </div>
+</div>
+
+<!-- History Modal -->
+<div class="modal-overlay" id="history-overlay">
+  <div class="modal" style="width:860px;max-width:96vw">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;gap:16px;flex-wrap:wrap">
+      <h2 style="margin:0">History</h2>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div id="history-date-dots" style="display:flex;gap:5px;flex-wrap:wrap;max-width:380px"></div>
+        <input type="date" id="history-date-input" style="width:150px" />
+        <button class="btn-ghost btn-xs" id="btn-restore-day" title="Restore all non-done tasks from this day to today's board">↩ Restore Day</button>
+        <button class="btn-ghost" id="history-close">Close</button>
+      </div>
+    </div>
+    <div id="history-no-data" style="display:none;color:var(--text-muted);text-align:center;padding:40px 0;font-size:13px">No tasks recorded for this date.</div>
+    <div id="history-board" style="display:flex;gap:14px;overflow-x:auto;padding-bottom:8px"></div>
+    <div id="history-summary" style="margin-top:14px;font-size:12px;color:var(--text-muted);display:flex;gap:18px;flex-wrap:wrap"></div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-overlay" id="settings-overlay">
+  <div class="modal" style="max-width:380px">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+      <h2 style="margin:0">Settings</h2>
+      <button class="btn-ghost btn-xs" id="settings-close">Close</button>
+    </div>
+    <div class="form-row">
+      <label>Daily board reset time</label>
+      <input type="time" id="settings-reset-time" value="05:30" />
+      <div style="font-size:10px;color:var(--text-muted);margin-top:6px">The board treats this as the start of a new day — carry-forward tasks move over and the date display updates after this time.</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-ghost" id="settings-cancel">Cancel</button>
+      <button class="btn-primary" id="settings-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- History Task Detail Modal -->
+<div class="modal-overlay" id="hist-detail-overlay">
+  <div class="modal" style="max-width:420px">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;gap:12px">
+      <h2 style="margin:0;flex:1;word-break:break-word;font-size:14px" id="hist-detail-title"></h2>
+      <button class="btn-ghost btn-xs" id="hist-detail-close" style="flex-shrink:0">Close</button>
+    </div>
+    <div id="hist-detail-body"></div>
+    <div class="modal-actions" style="margin-top:18px">
+      <button class="btn-ghost" id="hist-detail-restore" style="margin-right:auto">↩ Restore to today</button>
+      <button class="btn-primary" id="hist-detail-done">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- Help Modal -->
+<div class="modal-overlay" id="help-overlay">
+  <div class="modal" style="max-width:580px;max-height:80vh;overflow-y:auto">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+      <h2 style="margin:0">How TaskBoard works</h2>
+      <button class="btn-ghost btn-xs" id="help-close">Close</button>
+    </div>
+    <div class="help-body">
+      <div class="help-section">
+        <h3>Board &amp; Columns</h3>
+        <p>Tasks live in columns (To Do, In Progress, Done by default). Drag cards between columns or click the <strong>›</strong> button to advance. Add custom columns with <strong>+ Add Column</strong>. Drag column headers to reorder.</p>
+      </div>
+      <div class="help-section">
+        <h3>Tasks</h3>
+        <p>Click <strong>+ Add Task</strong> to create a task. Choose a column, set priority, output impact, time estimate, and deadline. <strong>Constant</strong> tasks carry over every day regardless of completion. <strong>Add-on</strong> tasks carry only if "Carry forward" is checked and they're not done.</p>
+      </div>
+      <div class="help-section">
+        <h3>Breaks</h3>
+        <p>Check "Mark as break" when adding a task to log unplanned time away — meetings, interruptions, etc. Break blocks appear on the timeline in dark red so you can see where the day was spent.</p>
+      </div>
+      <div class="help-section">
+        <h3>Timeline</h3>
+        <p>The 24-hour strip auto-schedules tasks from the current time. <strong>⚡ Auto-Schedule</strong> repacks everything from now. <strong>✓ Confirm Schedule</strong> locks start times onto tasks — the schedule persists on refresh. <strong>🔓 Unlock</strong> resumes live scheduling.</p>
+      </div>
+      <div class="help-section">
+        <h3>Recurring Tasks</h3>
+        <p>Recurring tasks live in their own column. Tap a card to tick it done for today. The Recurring Log tab in the sidebar shows completion streaks over the last 14 days.</p>
+      </div>
+      <div class="help-section">
+        <h3>Categories &amp; Filtering</h3>
+        <p>Tag tasks with color-coded categories via <strong>🏷 Tags</strong>. Click a category chip on any card to filter the entire board to that category.</p>
+      </div>
+      <div class="help-section">
+        <h3>History &amp; Restore</h3>
+        <p>The <strong>🕓 History</strong> modal shows every past day's board. Click any task card to view its details. Use <strong>↩ Restore to today</strong> to bring tasks back, or restore an entire day at once.</p>
+      </div>
+      <div class="help-section">
+        <h3>Analytics</h3>
+        <p>The sidebar <strong>Analytics</strong> tab shows output-impact to time-spent ratios across selectable periods (3 days, week, month, quarter). Use this to spot which work delivers the most value per hour.</p>
+      </div>
+      <div class="help-section">
+        <h3>Backup &amp; Restore</h3>
+        <p><strong>↓ Backup</strong> exports a full JSON snapshot of all tasks, recurring items, categories, and logs. <strong>↑ Restore</strong> merges a backup file back in.</p>
+      </div>
+      <div class="help-section">
+        <h3>Settings</h3>
+        <p>The board resets at <strong>5:30 AM</strong> by default — before that time, you're still on yesterday's board. Change this in <strong>⚙ Settings</strong>.</p>
+      </div>
+      <div class="help-section">
+        <h3>Keyboard shortcuts</h3>
+        <p><kbd>⌘K</kbd> opens search. <kbd>⌘Z</kbd> undoes. <kbd>⌘⇧Z</kbd> redoes. <kbd>Esc</kbd> closes any open modal.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
