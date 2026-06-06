@@ -73,7 +73,7 @@ async function saveTasks(t) {
 async function applySnapshot(snap) {
   tasks = JSON.parse(snap);
   lastSnapshot = snap;
-  await directSet({ ['tb_tasks_' + TODAY]: tasks });
+  await storeSet({ ['tb_tasks_' + TODAY]: tasks }); // use storeSet to keep cache in sync
   flashSaved();
   render();
   renderTimeline();
@@ -170,6 +170,25 @@ async function saveBucketOrder() {
 
 // ── Column sort state ──────────────────────────
 let colSorts = {};
+
+async function loadPrefs() {
+  const v = await directGet('tb_prefs', {});
+  if (v && typeof v === 'object') {
+    if (v.colSorts)                      colSorts        = v.colSorts;
+    if (v.tlVisible !== undefined)       tlVisible       = v.tlVisible;
+    if (v.tlShowRecurring !== undefined) tlShowRecurring = v.tlShowRecurring;
+    if (Array.isArray(v.tlHiddenRecIds)) tlHiddenRecIds  = new Set(v.tlHiddenRecIds);
+  }
+}
+
+async function savePrefs() {
+  await directSet({ tb_prefs: {
+    colSorts,
+    tlVisible,
+    tlShowRecurring,
+    tlHiddenRecIds: [...tlHiddenRecIds],
+  }});
+}
 
 // ── Helpers ────────────────────────────────────
 function uuid() { return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
@@ -300,7 +319,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes['tb_rec_log_'+TODAY])  nrr = true;
   if (changes['tb_custom_buckets'])  { loadBuckets().then(() => renderBoard()); return; }
   if (changes['tb_categories'])      { loadCategories().then(() => render()); return; }
-  if (nr)  try { render(); renderTimeline(); } catch {}
+  // Sync schedule lock state — keeps UI correct if storage is written from another tab
+  // or after a service-worker restart re-persists the value.
+  if (changes['tb_sched_locked_'+TODAY]) {
+    const v = changes['tb_sched_locked_'+TODAY].newValue;
+    tlLocked = !!v;
+    setTlLockUI(tlLocked);
+  }
+  if (nr)  try { render(); renderTimelineDebounced(); } catch {}
   if (nrr) try { renderRecurring(); } catch {}
 });
 
@@ -338,28 +364,36 @@ async function initDay() {
 
   if (Array.isArray(lastTasks)) {
     lastTasks.forEach(t => {
-      // Skip if this task (by id) already exists today
-      if (existing.find(e => e.id === t.id)) return;
+      // Deduplicate: skip if this task (by id OR sourceId) already exists today
+      const sourceId = t.sourceId || t.id;
+      if (existing.find(e => e.id === t.id || e.sourceId === sourceId)) return;
 
-      if (t.type === 'constant') {
+      if (t.type === 'constant' && !t.archived) {
         // Constant: always carry, preserve bucket (reset done→todo)
+        // Clear scheduledStart — yesterday's time slots are stale
         const status = t.status === 'done' ? 'todo' : t.status;
         carried.push({
           ...t,
           id: uuid(),
+          sourceId,
           status,
+          scheduledStart: null,   // clear stale time
           createdDate: TODAY,
           carriedFrom: lastDate,
+          carryCount: (t.carryCount || 0) + 1,
           order: existing.length + carried.length,
           pinned: false,
         });
       } else if (t.type === 'addon' && t.carryForward && t.status !== 'done' && !t.archived) {
-        // Add-on: carry with original bucket preserved
+        // Add-on: carry with original bucket preserved, clear stale time
         carried.push({
           ...t,
           id: uuid(),
+          sourceId,
+          scheduledStart: null,   // clear stale time
           createdDate: TODAY,
           carriedFrom: lastDate,
+          carryCount: (t.carryCount || 0) + 1,
           order: existing.length + carried.length,
           pinned: false,
         });
@@ -416,7 +450,7 @@ function renderBoard() {
     // Restore sort selection
     const sel = col.querySelector('.sort-select');
     if (colSorts[b.id]) sel.value = colSorts[b.id];
-    sel.addEventListener('change', e => { colSorts[b.id] = e.target.value; render(); });
+    sel.addEventListener('change', e => { colSorts[b.id] = e.target.value; render(); savePrefs(); });
 
     col.querySelector('.col-delete-btn')?.addEventListener('click', async () => {
       if (!confirm(`Delete column "${b.label}"? Tasks in it will move to To Do.`)) return;
@@ -534,7 +568,11 @@ function makeCard(t) {
     if (t.impact) meta += `<span class="impact-badge ${t.impact}">${{critical:'🚨',high:'⬆',medium:'➡',low:'⬇'}[t.impact]||''} ${t.impact}</span>`;
   }
   if (dl)            meta += `<span class="deadline-chip ${dl.cls}">📅 ${dl.text}</span>`;
-  if (t.carriedFrom) meta += `<span class="carry-badge">↩ Carried</span>`;
+  if (t.carriedFrom) {
+    const days = t.carryCount || 1;
+    const cls  = days >= 5 ? 'carry-badge carry-badge-warn' : 'carry-badge';
+    meta += `<span class="${cls}">↩ ${days}d</span>`;
+  }
   if (t.pinned)      meta += `<span class="pin-badge">📌</span>`;
   if (t.carryForward && t.status !== 'done' && t.type === 'addon') meta += `<span class="carry-badge">→ Carry</span>`;
 
@@ -631,6 +669,7 @@ function makeCard(t) {
     e.stopPropagation();
     const task = tasks.find(x => x.id === t.id); if (!task) return;
     task.archived = true;
+    task.scheduledStart = null; // clear stale slot so it doesn't reappear if unarchived
     await saveTasks(tasks); render(); renderTimeline();
   });
   card.querySelector('[data-act="delete"]')?.addEventListener('click', async e => {
@@ -712,10 +751,21 @@ function updateStats(real) {
 // ── 24hr Timeline ──────────────────────────────
 const PX_PER_MIN   = 1.8;          // pixels per minute
 const TL_TASK_TOP  = 24;           // px from track top for task blocks
-const TL_TASK_H    = 58;           // height of task block
-const DEFAULT_DUR  = 30;           // default duration if no estimate
+const TL_TASK_H    = 54;           // height of one lane's task block
+const TL_LANE_GAP  = 4;            // vertical gap between lanes
+const DEFAULT_DUR  = 30;           // default duration for breaks without estimate
+const MAX_MINS     = 1440;         // cap at midnight (24 × 60)
 let   tlVisible    = true;
 let   tlLocked     = false;        // true = times are frozen / confirmed
+let   tlScrolledToNow = false;     // only auto-scroll to "now" once per session
+
+// Cached recurring-task completion log for today (populated by renderRecurring)
+let todayRecLogIds = new Set();
+
+// Timeline UI state
+let tlShowRecurring  = true;
+let tlHiddenRecIds   = new Set(); // recurring task IDs individually hidden from timeline
+let tlInsertMins     = null; // pending insert time from gap click
 
 function minsToTimeStr(mins) {
   const h  = Math.floor(Math.abs(mins) / 60) % 24;
@@ -738,16 +788,61 @@ function timeStrToMins(str) {
   return parseInt(parts[0]) * 60 + parseInt(parts[1] || '0');
 }
 
-function scheduleTasks() {
-  const now     = new Date();
-  const nowMins = now.getHours() * 60 + now.getMinutes();
+// Find the first gap >= duration starting from `from`, avoiding fixedBlocks.
+function findGap(from, duration, fixedBlocks) {
+  let start = Math.min(from, MAX_MINS);
+  while (start + duration <= MAX_MINS) {
+    const end = start + duration;
+    const clash = fixedBlocks.find(b => b.startMin < end && b.endMin > start);
+    if (!clash) return start;
+    start = clash.endMin;
+  }
+  return Math.min(start, MAX_MINS); // overflow — callers cap at MAX_MINS
+}
 
-  // Collect all non-archived tasks — bucket order is intentionally ignored.
-  // Tasks are ordered by their id (timestamp-based) so dragging columns never
-  // changes the timeline sequence.
-  const all = tasks
-    .filter(t => !t.archived)
-    .sort((a, b) => a.id.localeCompare(b.id));
+// Assign non-overlapping vertical lanes to scheduled blocks.
+function assignLanes(scheduled) {
+  const lanes = []; // each entry is the endMin of the last block in that lane
+  return scheduled.map(item => {
+    let lane = lanes.findIndex(endMin => endMin <= item.startMin);
+    if (lane === -1) { lane = lanes.length; }
+    lanes[lane] = item.endMin;
+    return { ...item, lane };
+  });
+}
+
+function scheduleTasks(nowMins) {
+  if (nowMins === undefined) {
+    const now = new Date();
+    nowMins = now.getHours() * 60 + now.getMinutes();
+  }
+
+  const boardTasks = tasks.filter(t => !t.archived);
+
+  // Include recurring tasks only when the global toggle is on,
+  // and skip any individually hidden ones
+  const recAsTasks = tlShowRecurring
+    ? recurringTasks
+        .filter(t => t.timeEstimate && !tlHiddenRecIds.has(t.id))
+        .map(t => ({
+          ...t,
+          status:      todayRecLogIds.has(t.id) ? 'done' : 'todo',
+          isRecurring: true,
+          type:        'addon',
+          priority:    'medium',
+        }))
+    : [];
+
+  // Sort all together: explicit tlOrder first, then bucket+card order for the rest
+  const all = [...boardTasks, ...recAsTasks].sort((a, b) => {
+    if (a.tlOrder !== undefined && b.tlOrder !== undefined) return a.tlOrder - b.tlOrder;
+    if (a.tlOrder !== undefined) return -1;
+    if (b.tlOrder !== undefined) return  1;
+    const ai = buckets.findIndex(bk => bk.id === a.status);
+    const bi = buckets.findIndex(bk => bk.id === b.status);
+    if (ai !== bi) return ai - bi;
+    return (a.order ?? 0) - (b.order ?? 0);
+  });
 
   const withStart    = all.filter(t => t.scheduledStart);
   const withoutStart = all.filter(t => !t.scheduledStart);
@@ -755,54 +850,70 @@ function scheduleTasks() {
   const result = [];
   const queued = [];
 
-  // --- Tasks with a manually set (or confirmed) scheduledStart ---
-  // Place them at their explicit time; they don't affect the auto cursor.
+  // --- Fixed-time tasks (have scheduledStart) ---
   withStart.forEach(task => {
-    const duration = Number(task.timeEstimate) || (task.isBreak ? 30 : DEFAULT_DUR);
-    const startMin = timeStrToMins(task.scheduledStart);
-    result.push({ task, startMin, endMin: startMin + duration });
+    const duration = Number(task.timeEstimate) || (task.isBreak ? DEFAULT_DUR : DEFAULT_DUR);
+    const startMin = Math.min(timeStrToMins(task.scheduledStart), MAX_MINS);
+    const endMin   = Math.min(startMin + duration, MAX_MINS);
+    result.push({ task, startMin, endMin });
   });
 
-  // --- Tasks without a scheduledStart — auto-pack from now ---
-  // Only run when NOT locked (locked means every task already has scheduledStart).
   if (!tlLocked) {
-    // Start cursor after the last confirmed block, or from now — whichever is later
+    // --- Auto-pack: find gaps between fixed blocks, starting from now ---
+    // Done tasks keep their scheduledStart (shown as green) but don't consume cursor
     let cursor = nowMins;
-    if (result.length) {
-      cursor = Math.max(cursor, ...result.map(r => r.endMin));
-    }
 
     withoutStart.forEach(task => {
-      const duration = Number(task.timeEstimate) || (task.isBreak ? 30 : 0);
+      // Skip done tasks — they've already been completed, don't re-schedule them
+      if (task.status === 'done') return;
+
+      const duration = Number(task.timeEstimate) || (task.isBreak ? DEFAULT_DUR : 0);
       if (!duration) { queued.push(task); return; }
-      result.push({ task, startMin: cursor, endMin: cursor + duration });
-      cursor += duration;
+      if (cursor >= MAX_MINS) { queued.push(task); return; }
+
+      // Find the next free slot (gaps around fixed blocks)
+      const start = findGap(cursor, duration, result);
+      const end   = Math.min(start + duration, MAX_MINS);
+      result.push({ task, startMin: start, endMin: end });
+      cursor = end;
+    });
+  } else {
+    // Locked: tasks without scheduledStart go to queue (they're new — not yet confirmed)
+    withoutStart.forEach(task => {
+      if (task.status !== 'done') queued.push(task);
     });
   }
 
-  // Sort final list by start time so the track renders left-to-right correctly
   result.sort((a, b) => a.startMin - b.startMin);
-
   return { scheduled: result, queued };
+}
+
+// Debounce guard — prevents double render when both explicit call + onChanged fire together
+let _tlRenderTimer = null;
+function renderTimelineDebounced() {
+  clearTimeout(_tlRenderTimer);
+  _tlRenderTimer = setTimeout(() => renderTimeline(), 60);
 }
 
 function renderTimeline() {
   if (!tlVisible) return;
 
-  const track = document.getElementById('timeline-track');
+  const track   = document.getElementById('timeline-track');
   const queueEl = document.getElementById('tl-queue-tasks');
   if (!track || !queueEl) return;
-  track.innerHTML = '';
+
+  // Share a single nowMins for both scheduling and the "now" line — prevents 1-min drift
+  const now     = new Date();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+
+  track.innerHTML  = '';
   queueEl.innerHTML = '';
 
-  const totalWidth = 24 * 60 * PX_PER_MIN;
-  const trackH     = TL_TASK_TOP + TL_TASK_H + 8;
-  track.style.width  = totalWidth + 'px';
-  track.style.height = trackH + 'px';
+  const totalWidth = MAX_MINS * PX_PER_MIN;
 
   // Hour grid + labels
   for (let h = 0; h < 24; h++) {
-    const x = h * 60 * PX_PER_MIN;
+    const x    = h * 60 * PX_PER_MIN;
     const line = document.createElement('div');
     line.className = 'tl-grid-line' + (h % 6 === 0 ? ' major' : '');
     line.style.left = x + 'px';
@@ -815,97 +926,240 @@ function renderTimeline() {
     track.appendChild(label);
   }
 
-  // Current time line
-  const now     = new Date();
-  const nowMins = now.getHours() * 60 + now.getMinutes();
+  // Current-time line
   const nowLine = document.createElement('div');
   nowLine.className = 'tl-now-line';
   nowLine.style.left = (nowMins * PX_PER_MIN) + 'px';
   track.appendChild(nowLine);
 
-  // Schedule
-  const { scheduled, queued } = scheduleTasks();
+  // Schedule (pass shared nowMins)
+  const { scheduled, queued } = scheduleTasks(nowMins);
 
   // Queue panel
   if (queued.length === 0) {
-    queueEl.innerHTML = '<div style="font-size:10px;color:var(--text-muted);text-align:center;padding-top:8px">All tasks have estimates</div>';
+    const msg = tlLocked
+      ? 'Add estimate to new tasks to include them'
+      : 'All scheduled tasks have estimates';
+    queueEl.innerHTML = `<div style="font-size:10px;color:var(--text-muted);text-align:center;padding-top:8px">${msg}</div>`;
   }
   queued.forEach(task => {
     const b   = buckets.find(x => x.id === task.status);
     const dot = document.createElement('div');
     dot.className = 'tl-queue-task';
-    dot.title     = task.title + '\n(no time estimate — add one to schedule)';
+    const hint = task.isRecurring ? '(recurring — add estimate to schedule)' : '(no time estimate)';
+    dot.title   = `${task.title}\n${hint}`;
     dot.innerHTML = `<span class="tl-queue-dot" style="background:${b?.color||'#6366f1'}"></span>${escHTML(task.title)}`;
-    dot.addEventListener('click', () => openModal(task.id));
+    dot.addEventListener('click', () => task.isRecurring ? openRecModal(task.id) : openModal(task.id));
     queueEl.appendChild(dot);
   });
 
-  // Update total time label
-  const totalMins = scheduled.reduce((s, x) => s + (x.endMin - x.startMin), 0);
-  document.getElementById('tl-total-time').textContent = totalMins ? `Total: ${fmtTime(totalMins)}` : '';
+  // Total = only pending non-break time (matches header "time left")
+  const pendingMins = scheduled
+    .filter(x => !x.task.isBreak && x.task.status !== 'done')
+    .reduce((s, x) => s + (x.endMin - x.startMin), 0);
+  document.getElementById('tl-total-time').textContent = pendingMins
+    ? `${fmtTime(pendingMins)} left`
+    : '';
+
+  // Assign vertical lanes to handle overlapping blocks
+  const laned = assignLanes(scheduled);
+  const maxLane = laned.length ? Math.max(...laned.map(x => x.lane)) : 0;
+  const trackH  = TL_TASK_TOP + (maxLane + 1) * (TL_TASK_H + TL_LANE_GAP) + 4;
+  track.style.width  = totalWidth + 'px';
+  track.style.height = trackH + 'px';
 
   // Draw task blocks
-  scheduled.forEach(({ task, startMin, endMin }) => {
+  laned.forEach(({ task, startMin, endMin, lane }) => {
     const bucket = buckets.find(b => b.id === task.status);
 
-    // Color coding: wasted=dark red, done=green, inprogress=yellow, past-deadline=red, else=bucket color
     let color;
-    if (task.isBreak) {
-      color = '#7f1d1d';                          // dark red for wasted time
-    } else if (task.status === 'done') {
-      color = '#16a34a';                          // green
-    } else if (task.status === 'inprogress') {
-      color = '#d97706';                          // amber/yellow
-    } else if (endMin < nowMins) {
-      color = '#b91c1c';                          // red — time window passed, not done
-    } else {
-      color = bucket?.color || '#6366f1';         // bucket color for future todos
-    }
+    if (task.isBreak)              color = '#7f1d1d';
+    else if (task.isRecurring && task.status === 'done') color = '#15803d';
+    else if (task.isRecurring)     color = '#c2410c';
+    else if (task.status === 'done')      color = '#16a34a';
+    else if (task.status === 'inprogress') color = '#d97706';
+    else if (endMin < nowMins)     color = '#b91c1c';
+    else                           color = bucket?.color || '#6366f1';
 
-    const width  = Math.max((endMin - startMin) * PX_PER_MIN - 2, 22);
-    const isDone = task.status === 'done';
+    const pxWidth = Math.max((endMin - startMin) * PX_PER_MIN - 2, 4);
+    const topPx   = TL_TASK_TOP + lane * (TL_TASK_H + TL_LANE_GAP);
+    const isDone  = task.status === 'done';
 
     const block = document.createElement('div');
     block.className = `tl-task-block${isDone ? ' is-done' : ''}`;
-    block.style.cssText = `left:${startMin * PX_PER_MIN}px;width:${width}px;top:${TL_TASK_TOP}px;background:${color};`;
-    block.title = `${task.title}\n${minsToTimeStr(startMin)} → ${minsToTimeStr(endMin)} (${fmtTime(endMin-startMin)})`;
+    block.style.cssText = `left:${startMin*PX_PER_MIN}px;width:${pxWidth}px;top:${topPx}px;height:${TL_TASK_H}px;background:${color};`;
+    block.title = `${task.title}${task.isRecurring ? ' (recurring)' : ''}\n${minsToTimeStr(startMin)} → ${minsToTimeStr(endMin)} (${fmtTime(endMin-startMin)})`;
 
     block.innerHTML = `
       <span class="tl-block-title">${escHTML(task.title)}</span>
       <span class="tl-block-time">${minsToTimeStr(startMin)}–${minsToTimeStr(endMin)}</span>
     `;
 
-    block.addEventListener('click', () => {
-      // Highlight on board & open modal
+    block.addEventListener('click', e => {
+      e.stopPropagation(); // prevent track gap-click from firing
       document.querySelectorAll('.task-card').forEach(c => c.classList.remove('highlighted'));
-      const cardEl = document.querySelector(`.task-card[data-id="${task.id}"]`);
-      if (cardEl) { cardEl.classList.add('highlighted'); cardEl.scrollIntoView({ behavior:'smooth', block:'nearest' }); }
-      openModal(task.id);
+      if (task.isRecurring) {
+        openRecModal(task.id);
+      } else {
+        const cardEl = document.querySelector(`.task-card[data-id="${task.id}"]`);
+        if (cardEl) { cardEl.classList.add('highlighted'); cardEl.scrollIntoView({ behavior:'smooth', block:'nearest' }); }
+        openModal(task.id);
+      }
     });
+
+    // ── Reorder arrows (unlocked, non-done tasks only) ──
+    if (!tlLocked && task.status !== 'done') {
+      const lBtn = document.createElement('button');
+      lBtn.className = 'tl-reorder-btn tl-reorder-left';
+      lBtn.textContent = '‹';
+      lBtn.title = 'Move earlier';
+      lBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        await moveTaskInTimeline(task.id, -1);
+      });
+      const rBtn = document.createElement('button');
+      rBtn.className = 'tl-reorder-btn tl-reorder-right';
+      rBtn.textContent = '›';
+      rBtn.title = 'Move later';
+      rBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        await moveTaskInTimeline(task.id, +1);
+      });
+      block.appendChild(lBtn);
+      block.appendChild(rBtn);
+    }
 
     track.appendChild(block);
 
-    // Deadline marker (if task has deadline and it's today)
-    if (task.deadline) {
+    // Deadline marker: only for non-done tasks due today
+    if (task.deadline && task.status !== 'done') {
       const dlDate = new Date(task.deadline + 'T00:00:00');
       if (localDate(dlDate) === TODAY) {
-        const dlMins  = 23 * 60 + 59;
-        const dlLine  = document.createElement('div');
+        // Pin marker at task's scheduled end (shows the constraint visually near the block)
+        const dlLine = document.createElement('div');
         dlLine.className = 'tl-deadline-line';
-        dlLine.style.left = (dlMins * PX_PER_MIN) + 'px';
-        dlLine.title = `Deadline: ${task.title}`;
+        dlLine.style.left  = (endMin * PX_PER_MIN) + 'px';
+        dlLine.style.top   = topPx + 'px';
+        dlLine.style.height = (TL_TASK_H + 4) + 'px';
+        dlLine.title = `Deadline today: ${task.title}`;
         track.appendChild(dlLine);
       }
     }
   });
 
-  // Scroll to current time (centered)
+  // ── Click empty track space to insert ───────
+  track.addEventListener('click', e => {
+    if (e.target.closest('.tl-task-block')) return; // handled by block
+    const xPx    = e.clientX - track.getBoundingClientRect().left;
+    const atMins = Math.round(Math.max(0, xPx / PX_PER_MIN) / 15) * 15;
+    showTlInsertPopup(e.clientX, e.clientY, atMins);
+  });
+
+  // Auto-scroll to "now" only on first render per session; preserve user scroll after that
   const scrollEl = document.getElementById('timeline-scroll');
-  if (scrollEl) {
-    const targetX = Math.max(0, nowMins * PX_PER_MIN - scrollEl.clientWidth / 3);
-    scrollEl.scrollLeft = targetX;
+  if (scrollEl && !tlScrolledToNow) {
+    scrollEl.scrollLeft = Math.max(0, nowMins * PX_PER_MIN - scrollEl.clientWidth / 3);
+    tlScrolledToNow = true;
   }
 }
+
+// ── Timeline reorder (‹ › buttons) ─────────────
+async function moveTaskInTimeline(taskId, direction) {
+  const { scheduled } = scheduleTasks();
+  // Only reorder pending (non-done) tasks
+  const moveable = scheduled.filter(s => s.task.status !== 'done');
+  const idx = moveable.findIndex(s => s.task.id === taskId);
+  if (idx === -1) return;
+
+  const newIdx = idx + direction;
+  if (newIdx < 0 || newIdx >= moveable.length) {
+    showToast(direction < 0 ? 'Already first' : 'Already last');
+    return;
+  }
+
+  const reordered = moveable.map(s => s.task);
+  const [moved]   = reordered.splice(idx, 1);
+  reordered.splice(newIdx, 0, moved);
+
+  // Stamp tlOrder on original objects in both arrays.
+  // Also clear scheduledStart on non-done tasks so the auto-packer
+  // respects tlOrder — tasks with scheduledStart sort purely by time
+  // and would ignore tlOrder entirely.
+  let recChanged = false;
+  reordered.forEach((t, i) => {
+    const orig = tasks.find(x => x.id === t.id);
+    const rec  = recurringTasks.find(x => x.id === t.id);
+    if (orig) { orig.tlOrder = i; orig.scheduledStart = null; }
+    if (rec)  { rec.tlOrder = i; rec.scheduledStart = null; recChanged = true; }
+  });
+
+  await saveTasks(tasks);
+  if (recChanged) await saveRecurring(recurringTasks);
+  renderTimeline();
+}
+
+// ── Timeline gap click — insert popup ──────────
+function showTlInsertPopup(clientX, clientY, atMins) {
+  tlInsertMins = atMins;
+  const popup = document.getElementById('tl-insert-popup');
+  document.getElementById('tl-insert-time-label').textContent = `at ${minsToTimeStr(atMins)}`;
+  // Position near click, keep inside viewport
+  const vw = window.innerWidth, vh = window.innerHeight;
+  popup.style.display = 'flex';
+  const pw = 140, ph = 110;
+  popup.style.left = Math.min(clientX, vw - pw - 10) + 'px';
+  popup.style.top  = Math.min(clientY + 8, vh - ph - 10) + 'px';
+}
+
+function hideTlInsertPopup() {
+  document.getElementById('tl-insert-popup').style.display = 'none';
+  tlInsertMins = null;
+}
+
+document.getElementById('tl-ins-task').addEventListener('click', () => {
+  if (tlInsertMins === null) return;
+  const t = minsToHHMM(tlInsertMins);
+  hideTlInsertPopup();
+  openModal();
+  // Pre-fill scheduled start after modal opens
+  requestAnimationFrame(() => {
+    document.getElementById('f-scheduled-start').value = t;
+  });
+});
+
+document.getElementById('tl-ins-rec').addEventListener('click', () => {
+  hideTlInsertPopup();
+  openRecModal();
+});
+
+document.getElementById('tl-ins-break').addEventListener('click', () => {
+  if (tlInsertMins === null) return;
+  const t = minsToHHMM(tlInsertMins);
+  hideTlInsertPopup();
+  openModal();
+  requestAnimationFrame(() => {
+    const isBreakEl = document.getElementById('f-isbreak');
+    isBreakEl.checked = true; isBreakEl.dispatchEvent(new Event('change'));
+    document.getElementById('f-title').value = '⏱ Break';
+    document.getElementById('f-scheduled-start').value = t;
+  });
+});
+
+// Close popup on outside click or Escape
+document.addEventListener('click', e => {
+  const popup = document.getElementById('tl-insert-popup');
+  if (popup.style.display !== 'none' && !popup.contains(e.target)) hideTlInsertPopup();
+});
+
+// ── Recurring toggle ────────────────────────────
+document.getElementById('btn-tl-toggle-recurring').addEventListener('click', () => {
+  tlShowRecurring = !tlShowRecurring;
+  const btn = document.getElementById('btn-tl-toggle-recurring');
+  btn.style.opacity = tlShowRecurring ? '1' : '0.4';
+  btn.title = tlShowRecurring ? 'Hide recurring tasks from timeline' : 'Show recurring tasks on timeline';
+  renderTimeline();
+  savePrefs();
+});
 
 function setTlLockUI(locked) {
   document.getElementById('tl-lock-badge').style.display       = locked ? '' : 'none';
@@ -914,11 +1168,13 @@ function setTlLockUI(locked) {
   document.getElementById('btn-auto-schedule').disabled         = locked;
 }
 
-// Auto-schedule: clears all scheduledStart fields and unlocks
+// Auto-schedule: clears scheduledStart on non-done tasks only and repacks from now
 document.getElementById('btn-auto-schedule').addEventListener('click', async () => {
   if (tlLocked) return;
-  tasks.forEach(t => { t.scheduledStart = null; });
+  tasks.forEach(t => { if (t.status !== 'done') { t.scheduledStart = null; delete t.tlOrder; } });
+  recurringTasks.forEach(t => { t.scheduledStart = null; delete t.tlOrder; });
   await saveTasks(tasks);
+  await saveRecurring(recurringTasks);
   renderTimeline();
   showToast('Auto-scheduled from now');
 });
@@ -932,7 +1188,7 @@ document.getElementById('btn-confirm-schedule').addEventListener('click', async 
   });
   await saveTasks(tasks);
   tlLocked = true;
-  await storeSet({ ['tb_sched_locked_' + TODAY]: true });
+  await directSet({ ['tb_sched_locked_' + TODAY]: true });
   setTlLockUI(true);
   renderTimeline();
   showToast(`🔒 Schedule locked — ${scheduled.length} task${scheduled.length !== 1 ? 's' : ''} confirmed`);
@@ -943,7 +1199,7 @@ document.getElementById('btn-unlock-schedule').addEventListener('click', async (
   tasks.forEach(t => { t.scheduledStart = null; });
   await saveTasks(tasks);
   tlLocked = false;
-  await storeSet({ ['tb_sched_locked_' + TODAY]: false });
+  await directSet({ ['tb_sched_locked_' + TODAY]: false });
   setTlLockUI(false);
   renderTimeline();
   showToast('🔓 Schedule unlocked — live auto-scheduling resumed');
@@ -956,7 +1212,8 @@ document.getElementById('btn-timeline-toggle').addEventListener('click', () => {
   const btn = document.getElementById('btn-timeline-toggle');
   sec.classList.toggle('collapsed', !tlVisible);
   btn.textContent = tlVisible ? '▲ Hide' : '▼ Show';
-  if (tlVisible) renderTimeline();
+  if (tlVisible) { tlScrolledToNow = false; renderTimeline(); }
+  savePrefs();
 });
 
 // Refresh timeline every minute — only when unlocked and visible
@@ -1052,7 +1309,7 @@ function renderSearchResults(q) {
   const container = document.getElementById('search-results');
   const results   = [];
 
-  // Search tasks
+  // Today's tasks
   tasks.filter(t => !t.archived).forEach(t => {
     const cat  = getCat(t.category);
     const hits = [t.title, t.description||'', cat?.label||''].some(s => s.toLowerCase().includes(q));
@@ -1060,13 +1317,13 @@ function renderSearchResults(q) {
       const bucket = buckets.find(b => b.id === t.status);
       results.push({
         type: 'task', icon: t.isBreak ? '⏱' : '📋',
-        title: t.title, desc: `${bucket?.label||t.status}${cat?' · '+cat.label:''}`,
+        title: t.title, desc: `Today · ${bucket?.label||t.status}${cat?' · '+cat.label:''}`,
         action: () => { closeSearch(); openModal(t.id); },
       });
     }
   });
 
-  // Search recurring
+  // Recurring tasks
   recurringTasks.forEach(t => {
     const cat  = getCat(t.category);
     const hits = [t.title, t.description||'', cat?.label||''].some(s => s.toLowerCase().includes(q));
@@ -1077,7 +1334,7 @@ function renderSearchResults(q) {
     });
   });
 
-  // Search categories
+  // Categories
   categories.forEach(c => {
     if (c.label.toLowerCase().includes(q)) results.push({
       type: 'category', icon: '🏷',
@@ -1088,13 +1345,7 @@ function renderSearchResults(q) {
 
   container.innerHTML = '';
 
-  if (!results.length) {
-    // No board matches — show Google fallback
-    const noMatch = document.createElement('div');
-    noMatch.className = 'search-empty';
-    noMatch.innerHTML = `Nothing on the board for "<strong>${escHTML(q)}</strong>"`;
-    container.appendChild(noMatch);
-  } else {
+  if (results.length) {
     results.forEach((r, i) => {
       const el = document.createElement('div');
       el.className = 'search-result' + (i === 0 ? ' focused' : '');
@@ -1109,9 +1360,39 @@ function renderSearchResults(q) {
       el.addEventListener('click', r.action);
       container.appendChild(el);
     });
+  } else {
+    const noMatch = document.createElement('div');
+    noMatch.className = 'search-empty';
+    noMatch.innerHTML = `Nothing on today's board for "<strong>${escHTML(q)}</strong>"`;
+    container.appendChild(noMatch);
   }
 
-  // Always append Google fallback at the bottom
+  // Cross-day history search (last 14 days, async — appended when ready)
+  if (q.length >= 2) {
+    searchHistory(q).then(histResults => {
+      if (!histResults.length) return;
+      const hdr = document.createElement('div');
+      hdr.style.cssText = 'font-size:10px;color:var(--text-muted);padding:6px 16px 2px;text-transform:uppercase;letter-spacing:.4px;font-weight:700';
+      hdr.textContent = 'From history';
+      container.insertBefore(hdr, container.lastChild); // before Google row
+      histResults.forEach(r => {
+        const el = document.createElement('div');
+        el.className = 'search-result';
+        el.innerHTML = `
+          <span class="sr-icon">🕓</span>
+          <div class="sr-body">
+            <div class="sr-title">${highlight(r.title, q)}</div>
+            <div class="sr-meta">${escHTML(r.desc)}</div>
+          </div>
+          <span class="sr-tag">history</span>
+        `;
+        el.addEventListener('click', r.action);
+        container.insertBefore(el, container.lastChild);
+      });
+    });
+  }
+
+  // Google fallback always at the bottom
   const googleRow = document.createElement('div');
   googleRow.className = 'search-result search-google-row';
   googleRow.innerHTML = `
@@ -1127,6 +1408,42 @@ function renderSearchResults(q) {
     closeSearch();
   });
   container.appendChild(googleRow);
+}
+
+// Search tasks across the last 14 days (excluding today which is already searched above)
+async function searchHistory(q) {
+  const results = [];
+  const seen    = new Set(tasks.map(t => t.title.toLowerCase())); // avoid re-showing today's results
+  const [yr, mo, da] = TODAY.split('-').map(Number);
+  const base = new Date(yr, mo - 1, da);
+
+  for (let i = 1; i <= 14; i++) {
+    const d = new Date(base); d.setDate(d.getDate() - i);
+    const key = localDate(d);
+    const dayTasks = await storeGet('tb_tasks_' + key, []);
+    if (!Array.isArray(dayTasks)) continue;
+    dayTasks.forEach(t => {
+      const titleLower = t.title.toLowerCase();
+      if (seen.has(titleLower)) return; // already shown today
+      const cat  = getCat(t.category);
+      const hits = [t.title, t.description||'', cat?.label||''].some(s => s.toLowerCase().includes(q));
+      if (hits) {
+        seen.add(titleLower);
+        results.push({
+          title: t.title,
+          desc: `${key} · ${t.status}${cat?' · '+cat.label:''}`,
+          action: () => {
+            closeSearch();
+            // Open history to that date
+            historyInput.value = key;
+            openHistory().then(() => renderHistoryForDate(key));
+          },
+        });
+      }
+    });
+    if (results.length >= 8) break; // cap at 8 history results
+  }
+  return results;
 }
 
 // ── Categories Manager ─────────────────────────
@@ -1610,7 +1927,7 @@ function renderArchive() {
   list.querySelectorAll('.archive-restore-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
       const task = tasks.find(x => x.id === btn.dataset.id);
-      if (task) { task.archived = false; await saveTasks(tasks); render(); renderArchive(); renderTimeline(); }
+      if (task) { task.archived = false; task.scheduledStart = null; await saveTasks(tasks); render(); renderArchive(); renderTimeline(); }
     });
   });
 }
@@ -1627,6 +1944,8 @@ async function renderRecurring() {
   if (!wrap) return;
   const todayLog = await getRecLog(TODAY);
   const doneIds  = new Set(todayLog.map(e => e.id));
+  // Cache for use by scheduleTasks (synchronous timeline render needs this)
+  todayRecLogIds = doneIds;
   wrap.innerHTML = ''; cnt.textContent = recurringTasks.length;
 
   if (!recurringTasks.length) {
@@ -1640,10 +1959,11 @@ async function renderRecurring() {
   });
 
   sorted.forEach(t => {
-    const done = doneIds.has(t.id);
+    const done    = doneIds.has(t.id);
+    const hidden  = tlHiddenRecIds.has(t.id);
     const card = document.createElement('div');
     const cat  = getCat(t.category);
-    card.className = `rec-card${done?' done-today':''}${t.pinned?' is-pinned':''}`;
+    card.className = `rec-card${done?' done-today':''}${t.pinned?' is-pinned':''}${hidden?' tl-hidden':''}`;
     card.draggable  = true;
     const time = fmtTime(t.timeEstimate);
     const impactHTML = t.impact ? `<span class="impact-badge ${t.impact}">${{critical:'🚨',high:'⬆',medium:'➡',low:'⬇'}[t.impact]} ${t.impact}</span>` : '';
@@ -1659,6 +1979,9 @@ async function renderRecurring() {
           ${catHTML}
           ${t.description ? `<span style="font-size:10px;color:var(--text-muted)">${escHTML(t.description.slice(0,40))}${t.description.length>40?'…':''}</span>` : ''}
           <div class="rec-actions">
+            <button class="card-action-btn btn-ghost" data-act="tl-hide" title="${hidden ? 'Show on timeline' : 'Hide from timeline'}">
+              ${hidden ? '◎' : '◉'}
+            </button>
             <button class="card-action-btn btn-ghost" data-act="pin"  title="${t.pinned?'Unpin':'Pin'}">📌</button>
             <button class="card-action-btn btn-ghost" data-act="edit">✎</button>
             <button class="card-action-btn btn-danger" data-act="del">✕</button>
@@ -1677,8 +2000,20 @@ async function renderRecurring() {
         await saveRecLog(TODAY, log);
       }
       await renderRecurring(); await updateRecAnalytics();
+      renderTimeline(); // recurring done-state changed — update timeline colors
     });
 
+    card.querySelector('[data-act="tl-hide"]')?.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (tlHiddenRecIds.has(t.id)) {
+        tlHiddenRecIds.delete(t.id);
+      } else {
+        tlHiddenRecIds.add(t.id);
+      }
+      await savePrefs();
+      await renderRecurring();
+      renderTimeline();
+    });
     card.querySelector('[data-act="pin"]')?.addEventListener('click', async e => {
       e.stopPropagation(); t.pinned = !t.pinned;
       await saveRecurring(recurringTasks); await renderRecurring();
@@ -1686,6 +2021,9 @@ async function renderRecurring() {
     card.querySelector('[data-act="edit"]')?.addEventListener('click', e => { e.stopPropagation(); openRecModal(t.id); });
     card.querySelector('[data-act="del"]')?.addEventListener('click', async e => {
       e.stopPropagation(); recurringTasks = recurringTasks.filter(x => x.id !== t.id);
+      // Also clean up any hidden state for this task
+      tlHiddenRecIds.delete(t.id);
+      await savePrefs();
       await saveRecurring(recurringTasks); await renderRecurring();
     });
 
@@ -1816,12 +2154,14 @@ const IMPACT_SCORE = { critical: 4, high: 3, medium: 2, low: 1 };
 
 async function loadAnalytics(days) {
   const body = document.getElementById('analytics-body'); if (!body) return;
-  const today = new Date();
+  // Anchor to TODAY (effective board date, not wall-clock) so pre-reset-time readings are correct
+  const [yr, mo, da] = TODAY.split('-').map(Number);
+  const todayDate = new Date(yr, mo - 1, da);
 
   // Collect done tasks across the period
   const allDone = [];
   for (let i = 0; i < days; i++) {
-    const d = new Date(today); d.setDate(d.getDate() - i);
+    const d = new Date(todayDate); d.setDate(d.getDate() - i);
     const key = localDate(d);
     const dayTasks = await storeGet('tb_tasks_' + key, []);
     if (!Array.isArray(dayTasks)) continue;
@@ -1921,7 +2261,7 @@ async function getAllStoredDates() {
   return Object.keys(all)
     .filter(k => k.startsWith('tb_tasks_'))
     .map(k => k.replace('tb_tasks_',''))
-    .filter(d => d !== TODAY && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))  // include TODAY so user can review current board
     .sort().reverse();
 }
 
@@ -1929,8 +2269,10 @@ function renderHistoryDots(dates, selected) {
   const el = document.getElementById('history-date-dots'); el.innerHTML = '';
   if (!dates.length) { el.innerHTML = '<span style="font-size:11px;color:var(--text-muted)">No past data</span>'; return; }
   dates.forEach(d => {
+    const isToday = d === TODAY;
     const dot = document.createElement('div');
-    dot.className = 'date-dot' + (d === selected ? ' active' : ''); dot.title = d;
+    dot.className = 'date-dot' + (d === selected ? ' active' : '') + (isToday ? ' date-dot-today' : '');
+    dot.title = isToday ? `${d} (Today)` : d;
     dot.addEventListener('click', () => {
       historyInput.value = d; renderHistoryForDate(d);
       document.querySelectorAll('.date-dot').forEach(x => x.classList.remove('active')); dot.classList.add('active');
@@ -1974,11 +2316,15 @@ async function renderHistoryForDate(date) {
           <div class="${status==='done'?'history-card-title done-text':'history-card-title'}">${escHTML(t.title)}</div>
           <div class="history-card-meta">${meta}</div>
           ${t.description ? `<div class="history-card-desc">${escHTML(t.description)}</div>` : ''}
-          ${status !== 'done' && !t.archived ? `<button class="history-restore-task-btn" data-id="${t.id}" data-date="${date}">↩ Restore to today</button>` : ''}
+          ${status !== 'done' && !t.archived && date !== TODAY ? `<button class="history-restore-task-btn" data-id="${t.id}" data-date="${date}">↩ Restore to today</button>` : ''}
         `;
         card.querySelector('.history-restore-task-btn')?.addEventListener('click', async e => {
           e.stopPropagation();
-          const newTask = { ...t, id:uuid(), createdDate:TODAY, carriedFrom:date, order:nextOrder(t.status), pinned:false, archived:false };
+          // Dedup: skip if an equivalent task (same sourceId chain) already exists today
+          const srcId = t.sourceId || t.id;
+          const alreadyHere = tasks.find(x => x.id === t.id || x.sourceId === srcId || (x.sourceId && x.sourceId === t.id));
+          if (alreadyHere) { showToast('Already on today\'s board'); e.target.textContent = '✓ Already here'; e.target.disabled = true; return; }
+          const newTask = { ...t, id:uuid(), sourceId:srcId, scheduledStart:null, createdDate:TODAY, carriedFrom:date, order:nextOrder(t.status), pinned:false, archived:false };
           tasks.push(newTask);
           await saveTasks(tasks); render(); renderTimeline();
           e.target.textContent = '✓ Restored'; e.target.disabled = true;
@@ -2001,19 +2347,24 @@ async function renderHistoryForDate(date) {
 
 // Restore entire day
 document.getElementById('btn-restore-day').addEventListener('click', async () => {
-  if (!historyCurrentDate) return;
+  if (!historyCurrentDate || historyCurrentDate === TODAY) {
+    showToast('Already viewing today\'s board'); return;
+  }
   const dayTasks = await storeGet('tb_tasks_'+historyCurrentDate, []);
   const toRestore = dayTasks.filter(t => t.status !== 'done' && !t.archived);
   if (!toRestore.length) { showToast('Nothing to restore from this day'); return; }
   let added = 0;
   toRestore.forEach(t => {
-    if (!tasks.find(x => x.id === t.id)) {
-      tasks.push({ ...t, id:uuid(), createdDate:TODAY, carriedFrom:historyCurrentDate, order:nextOrder(t.status), pinned:false });
+    const srcId = t.sourceId || t.id;
+    // Dedup: skip if same task (by id or sourceId chain) already on today's board
+    const alreadyHere = tasks.find(x => x.id === t.id || x.sourceId === srcId || (x.sourceId && x.sourceId === t.id));
+    if (!alreadyHere) {
+      tasks.push({ ...t, id:uuid(), sourceId:srcId, scheduledStart:null, createdDate:TODAY, carriedFrom:historyCurrentDate, order:nextOrder(t.status), pinned:false });
       added++;
     }
   });
   await saveTasks(tasks); render(); renderTimeline();
-  showToast(`${added} task${added!==1?'s':''} restored from ${historyCurrentDate}`);
+  showToast(added ? `${added} task${added!==1?'s':''} restored from ${historyCurrentDate}` : 'All tasks already on today\'s board');
 });
 
 async function openHistory() {
@@ -2130,7 +2481,9 @@ histDetailOverlay.addEventListener('click', e => { if (e.target === histDetailOv
 // ── Boot ────────────────────────────────────────
 async function boot() {
   try { await loadSettings();   } catch(e) { console.error('loadSettings:', e); }
+  try { await loadPrefs();      } catch(e) { console.error('loadPrefs:', e); }
   TODAY = getEffectiveDate();
+  tlScrolledToNow = false; // reset scroll-to-now on each boot
   // Update date display to the effective board date (may differ from wall-clock date before reset time)
   const [yr, mo, da] = TODAY.split('-').map(Number);
   document.getElementById('date-display').textContent =
@@ -2140,12 +2493,24 @@ async function boot() {
   try { await initDay();        } catch(e) { console.error('initDay:', e); }
   try { tasks = await getTasks(); lastSnapshot = JSON.stringify(tasks); } catch(e) { tasks = []; }
   try { recurringTasks = await getRecurring(); } catch(e) { recurringTasks = []; }
-  // Restore schedule lock state
+  // Restore schedule lock state — use directGet to bypass service-worker cache,
+  // which can return false if the worker restarted since the lock was set.
   try {
-    const locked = await storeGet('tb_sched_locked_' + TODAY, false);
+    const locked = await directGet('tb_sched_locked_' + TODAY, false);
     tlLocked = !!locked;
     setTlLockUI(tlLocked);
-  } catch(e) { tlLocked = false; }
+  } catch(e) { tlLocked = false; setTlLockUI(false); }
+  // Apply persisted timeline visibility + recurring toggle state
+  try {
+    const sec = document.getElementById('timeline-section');
+    const btn = document.getElementById('btn-timeline-toggle');
+    if (sec && btn) {
+      sec.classList.toggle('collapsed', !tlVisible);
+      btn.textContent = tlVisible ? '▲ Hide' : '▼ Show';
+    }
+    const recBtn = document.getElementById('btn-tl-toggle-recurring');
+    if (recBtn) recBtn.style.opacity = tlShowRecurring ? '1' : '0.4';
+  } catch(e) {}
   try { renderBoard(); }       catch(e) { console.error('renderBoard:', e); }
   try { render(); }             catch(e) { console.error('render:', e); }
   try { await renderRecurring(); } catch(e) {}
