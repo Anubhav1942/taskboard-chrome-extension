@@ -334,9 +334,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
 document.addEventListener('keydown', e => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key === 'z') {
-    e.preventDefault();
-    e.shiftKey ? redoAction() : undoAction();
-    return;
+    // Don't intercept when focus is inside a text field — let the browser
+    // handle native text undo/redo for inputs, textareas, and contenteditable.
+    const tag = document.activeElement?.tagName;
+    const isTextField = tag === 'INPUT' || tag === 'TEXTAREA' ||
+                        document.activeElement?.isContentEditable;
+    if (!isTextField) {
+      e.preventDefault();
+      e.shiftKey ? redoAction() : undoAction();
+      return;
+    }
   }
   if (mod && e.key === 'k') { e.preventDefault(); document.getElementById('header-search-input').focus(); return; }
   if (e.key === 'Escape') {
