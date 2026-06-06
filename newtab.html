@@ -59,6 +59,7 @@
     <div class="tl-controls">
       <span id="tl-total-time"></span>
       <span id="tl-lock-badge" style="display:none;font-size:10px;color:#22c55e;font-weight:600;">🔒 Locked</span>
+      <button class="btn-ghost btn-xs" id="btn-tl-toggle-recurring" title="Show/hide recurring tasks on timeline">🔁 Recurring</button>
       <button class="btn-ghost btn-xs" id="btn-auto-schedule" title="Pack all pending tasks from now">⚡ Auto-Schedule</button>
       <button class="btn-primary btn-xs" id="btn-confirm-schedule" title="Lock these times onto all tasks">✓ Confirm Schedule</button>
       <button class="btn-ghost btn-xs" id="btn-unlock-schedule" style="display:none" title="Unlock and return to live auto-schedule">🔓 Unlock</button>
@@ -494,6 +495,14 @@
       </div>
     </div>
   </div>
+</div>
+
+<!-- Timeline insert popup -->
+<div id="tl-insert-popup" style="display:none">
+  <div class="tl-insert-label" id="tl-insert-time-label"></div>
+  <button class="tl-insert-btn" id="tl-ins-task">＋ Task</button>
+  <button class="tl-insert-btn" id="tl-ins-rec">🔁 Recurring</button>
+  <button class="tl-insert-btn" id="tl-ins-break">⏱ Break</button>
 </div>
 
 <script src="app.js"></script>
