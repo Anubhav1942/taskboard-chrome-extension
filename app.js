@@ -1183,10 +1183,19 @@ document.getElementById('btn-auto-schedule').addEventListener('click', async () 
 document.getElementById('btn-confirm-schedule').addEventListener('click', async () => {
   const { scheduled } = scheduleTasks();
   if (!scheduled.length) { showToast('No tasks to schedule'); return; }
+  let recChanged = false;
   scheduled.forEach(({ task, startMin }) => {
-    task.scheduledStart = minsToHHMM(startMin);
+    const startStr = minsToHHMM(startMin);
+    if (task.isRecurring) {
+      // task is a copy — find and stamp the original recurring task object
+      const orig = recurringTasks.find(r => r.id === task.id);
+      if (orig) { orig.scheduledStart = startStr; recChanged = true; }
+    } else {
+      task.scheduledStart = startStr;
+    }
   });
   await saveTasks(tasks);
+  if (recChanged) await saveRecurring(recurringTasks);
   tlLocked = true;
   await directSet({ ['tb_sched_locked_' + TODAY]: true });
   setTlLockUI(true);
@@ -1194,10 +1203,12 @@ document.getElementById('btn-confirm-schedule').addEventListener('click', async 
   showToast(`🔒 Schedule locked — ${scheduled.length} task${scheduled.length !== 1 ? 's' : ''} confirmed`);
 });
 
-// Unlock: clear all scheduledStart and resume live auto-scheduling
+// Unlock: clear scheduledStart from board tasks AND recurring tasks, resume live scheduling
 document.getElementById('btn-unlock-schedule').addEventListener('click', async () => {
   tasks.forEach(t => { t.scheduledStart = null; });
+  recurringTasks.forEach(t => { t.scheduledStart = null; });
   await saveTasks(tasks);
+  await saveRecurring(recurringTasks);
   tlLocked = false;
   await directSet({ ['tb_sched_locked_' + TODAY]: false });
   setTlLockUI(false);
